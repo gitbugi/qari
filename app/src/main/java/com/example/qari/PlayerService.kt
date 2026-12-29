@@ -11,6 +11,9 @@ import android.speech.*
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
@@ -23,6 +26,16 @@ import kotlin.concurrent.thread
 
 class PlayerService : Service() {
 
+    data class PlayerState(
+        val running: Boolean = false,
+        val prepared: Boolean = false,
+        val isPlaying: Boolean = false,
+        val playWanted: Boolean = true,
+        val positionMs: Int = 0,
+        val durationMs: Int = 0,
+        val status: String = "Nicht gestartet"
+    )
+
     companion object {
         const val ACTION_QUIT = "com.example.qari.BEENDEN"
         private const val CHANNEL = "player"
@@ -33,6 +46,24 @@ class PlayerService : Service() {
         var status = "Nicht gestartet"
             private set
         var listener: ((String) -> Unit)? = null
+
+        private val _state = MutableStateFlow(PlayerState())
+        val state: StateFlow<PlayerState> = _state.asStateFlow()
+
+        @Volatile
+        private var instance: PlayerService? = null
+
+        fun togglePlayPause() {
+            instance?.let { service -> service.main.post { service.handleTogglePlayPause() } }
+        }
+
+        fun seekTo(positionMs: Int) {
+            instance?.let { service -> service.main.post { service.handleSeekTo(positionMs) } }
+        }
+
+        fun seekBy(deltaMs: Int) {
+            instance?.let { service -> service.main.post { service.handleSeekBy(deltaMs) } }
+        }
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -55,6 +86,7 @@ class PlayerService : Service() {
     private var playWanted = true
     private var busy = false      // Übersetzung läuft
     private var resume = true     // danach weiterspielen?
+    private var rewindAfterTts = false
     private var job = 0           // verwirft veraltete Antworten
     private var word = 0          // Wortnummer beim letzten Befehl
     private var hits = emptyList<String>()
@@ -62,6 +94,14 @@ class PlayerService : Service() {
     @Volatile private var capture: ByteArrayOutputStream? = null
     @Volatile private var listening = false
     private var micThread: Thread? = null
+    private var running = false
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            publishState()
+            if (running) main.postDelayed(this, 250L)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -70,6 +110,8 @@ class PlayerService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        instance = this
+        running = true
         startForeground(
             1, notification(),
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
@@ -78,6 +120,8 @@ class PlayerService : Service() {
         if (player != null) log("Läuft schon. Erst beenden.")
         else try {
             start()
+            main.removeCallbacks(ticker)
+            main.post(ticker)
         } catch (e: Exception) {
             log("Start fehlgeschlagen: ${e.message}")
             stopSelf()
@@ -117,6 +161,12 @@ class PlayerService : Service() {
                 it.seekTo(prefs().getInt(posKey, 0))
                 prepared = true
                 sync()
+                publishState()
+            }
+            setOnCompletionListener {
+                playWanted = false
+                prefs().edit().putInt(posKey, it.duration).apply()
+                publishState()
             }
             setOnErrorListener { _, a, b -> log("Player-Fehler $a/$b"); true }
             prepareAsync()
@@ -142,9 +192,30 @@ class PlayerService : Service() {
             if (busy && id == "ende$job") {
                 busy = false
                 playWanted = resume
+                if (playWanted && rewindAfterTts) {
+                    applyAfterTranslationRewind()
+                }
+                rewindAfterTts = false
                 sync()
             }
         }
+    }
+
+    private fun applyAfterTranslationRewind() {
+        val p = player ?: return
+        if (!prepared) return
+        val targetMs = when (afterTranslationMode()) {
+            "sentence" -> {
+                val startIdx = transcript?.sentenceStartIndex(word) ?: word
+                val sec = transcript?.timeAt(startIdx)
+                if (sec != null) (sec * 1000.0).toInt() else p.currentPosition
+            }
+            "seconds" -> p.currentPosition - afterTranslationSeconds() * 1000
+            else -> return
+        }.coerceIn(0, p.duration.coerceAtLeast(0))
+        p.seekTo(targetMs)
+        prefs().edit().putInt(posKey, targetMs).apply()
+        publishState(positionOverride = targetMs)
     }
 
     private fun speak(text: String, lang: String, last: Boolean = true) {
@@ -160,10 +231,50 @@ class PlayerService : Service() {
             p.pause()
             prefs().edit().putInt(posKey, p.currentPosition).apply()
         }
+        publishState()
+    }
+
+    private fun handleTogglePlayPause() {
+        cancel()
+        busy = false
+        playWanted = !playWanted
+        sync()
+    }
+
+    private fun handleSeekTo(positionMs: Int) {
+        val p = player ?: return
+        if (!prepared) return
+        val clamped = positionMs.coerceIn(0, p.duration.coerceAtLeast(0))
+        p.seekTo(clamped)
+        prefs().edit().putInt(posKey, clamped).apply()
+        publishState(positionOverride = clamped)
+    }
+
+    private fun handleSeekBy(deltaMs: Int) {
+        val p = player ?: return
+        if (!prepared) return
+        handleSeekTo(p.currentPosition + deltaMs)
+    }
+
+    private fun publishState(positionOverride: Int? = null) {
+        val p = player
+        val pos = positionOverride ?: if (prepared && p != null) p.currentPosition else 0
+        val dur = if (prepared && p != null) p.duration.coerceAtLeast(0) else 0
+        val playing = prepared && p != null && p.isPlaying
+        _state.value = PlayerState(
+            running = running,
+            prepared = prepared,
+            isPlaying = playing,
+            playWanted = playWanted,
+            positionMs = pos,
+            durationMs = dur,
+            status = status
+        )
     }
 
     private fun cancel() {
         job++
+        rewindAfterTts = false
         tts?.stop()
         asr?.destroy()
         asr = null
@@ -200,7 +311,7 @@ class PlayerService : Service() {
             }
             "übersetzen" -> {
                 begin()
-                val section = transcript?.section(word) ?: return
+                val section = transcript?.section(word, translateSentences()) ?: return
                 ask("pText", "", section)
             }
             "wort" -> {
@@ -228,7 +339,10 @@ class PlayerService : Service() {
             main.post {
                 if (id != job) return@post
                 answer.fold(
-                    { speak(it, lang) },
+                    {
+                        rewindAfterTts = true
+                        speak(it, lang)
+                    },
                     {
                         val message = it.message?.takeIf(String::isNotBlank)
                             ?: it.javaClass.simpleName
@@ -390,6 +504,7 @@ class PlayerService : Service() {
     private fun log(message: String) {
         Log.i("qari", message)
         status = message
+        publishState()
         main.post { listener?.invoke(message) }
     }
 
@@ -410,6 +525,8 @@ class PlayerService : Service() {
     }
 
     override fun onDestroy() {
+        running = false
+        instance = null
         listening = false
         micThread?.join(1000)
         cancel()
@@ -417,6 +534,7 @@ class PlayerService : Service() {
         if (prepared) player?.let { prefs().edit().putInt(posKey, it.currentPosition).apply() }
         player?.release()
         player = null
+        prepared = false
         tts?.shutdown()
         tone?.release()
         wakeLock?.release()

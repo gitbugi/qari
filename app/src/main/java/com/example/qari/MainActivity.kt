@@ -3,127 +3,665 @@ package com.example.qari
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
-import android.widget.*
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.qari.ui.theme.QariTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var statusView: TextView
-    private val fields = mutableMapOf<String, EditText>()
-    private val files = mapOf("audio" to "Audio", "text" to "Text (TXT)", "anker" to "Anker (JSON)")
-    private val buttons = mutableMapOf<String, Button>()
-    private var picking = "audio"
-
-    private val pick = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            prefs().edit().putString(picking, uri.toString()).apply()
-            label(picking)
-        }
-    }
+    private var isDarkMode by mutableStateOf(true)
+    private var audioUri by mutableStateOf("")
+    private var textUri by mutableStateOf("")
+    private var ankerUri by mutableStateOf("")
+    private var modelName by mutableStateOf("")
+    private var savedPositionMs by mutableIntStateOf(0)
+    private var uiErrorMessage by mutableStateOf<String?>(null)
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
-            ) startForegroundService(Intent(this, PlayerService::class.java))
-            else statusView.text = "Ohne Mikrofonrecht geht es nicht."
+            ) {
+                uiErrorMessage = null
+                startForegroundService(Intent(this, PlayerService::class.java))
+            } else {
+                uiErrorMessage = "Ohne Mikrofonrecht geht es nicht."
+            }
         }
-
-    private fun label(key: String) {
-        val uri = setting(key)
-        val name = if (uri.isEmpty()) "wählen" else Uri.parse(uri).lastPathSegment
-        buttons[key]?.text = "${files[key]}: $name"
-    }
-
-    private fun button(title: String, action: () -> Unit) = Button(this).apply {
-        text = title
-        isAllCaps = false
-        setOnClickListener { action() }
-    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        picking = savedInstanceState?.getString("picking") ?: "audio"
-        val column = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
+        enableEdgeToEdge()
+        refreshFromPrefs()
+
+        setContent {
+            QariTheme(darkTheme = isDarkMode) {
+                val playerState by PlayerService.state.collectAsState()
+                var followText by remember { mutableStateOf(false) }
+                var showInfoDialog by remember { mutableStateOf(false) }
+
+                var metadataDurationMs by remember { mutableIntStateOf(0) }
+                LaunchedEffect(audioUri) {
+                    metadataDurationMs = if (audioUri.isNotEmpty()) {
+                        withContext(Dispatchers.IO) { readAudioDurationMs(audioUri) }
+                    } else 0
+                }
+
+                var transcript by remember { mutableStateOf<Transcript?>(null) }
+                var transcriptError by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(followText, textUri, ankerUri) {
+                    if (!followText) return@LaunchedEffect
+                    if (textUri.isEmpty() || ankerUri.isEmpty()) {
+                        transcript = null
+                        transcriptError = "Bitte Text- und Anker-Dateien in den Einstellungen wählen."
+                        return@LaunchedEffect
+                    }
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val txt = contentResolver.openInputStream(Uri.parse(textUri))!!
+                                .bufferedReader().use { it.readText() }
+                            val json = contentResolver.openInputStream(Uri.parse(ankerUri))!!
+                                .bufferedReader().use { it.readText() }
+                            Transcript(txt, json)
+                        }
+                    }
+                    result.fold(
+                        onSuccess = {
+                            transcript = it
+                            transcriptError = null
+                        },
+                        onFailure = {
+                            transcript = null
+                            transcriptError = "Text konnte nicht geladen werden: ${it.message}"
+                        }
+                    )
+                }
+
+                val effectiveDurationMs =
+                    if (playerState.prepared && playerState.durationMs > 0) playerState.durationMs
+                    else metadataDurationMs
+                val effectivePositionMs =
+                    if (playerState.prepared) playerState.positionMs
+                    else savedPositionMs.coerceIn(0, effectiveDurationMs.coerceAtLeast(0))
+
+                MainScreen(
+                    playerState = playerState,
+                    uiErrorMessage = uiErrorMessage,
+                    audioUri = audioUri,
+                    effectivePositionMs = effectivePositionMs,
+                    effectiveDurationMs = effectiveDurationMs,
+                    followText = followText,
+                    onToggleFollowText = { followText = !followText },
+                    onOpenInfo = { showInfoDialog = true },
+                    transcript = transcript,
+                    transcriptError = transcriptError,
+                    onOpenSettings = {
+                        startActivity(Intent(this@MainActivity, SettingsActivity::class.java))
+                    },
+                    onPlayPauseOrStart = {
+                        if (playerState.running) {
+                            PlayerService.togglePlayPause()
+                        } else {
+                            startPlaybackService()
+                        }
+                    },
+                    onStopService = {
+                        stopService(Intent(this@MainActivity, PlayerService::class.java))
+                    },
+                    onSeekTo = { targetMs ->
+                        val clamped = targetMs.coerceIn(0, effectiveDurationMs.coerceAtLeast(0))
+                        if (playerState.running && playerState.prepared) {
+                            PlayerService.seekTo(clamped)
+                        } else if (audioUri.isNotEmpty()) {
+                            savedPositionMs = clamped
+                            prefs().edit().putInt("pos|$audioUri", clamped).apply()
+                        }
+                    },
+                    onSeekBy = { deltaMs ->
+                        if (playerState.running && playerState.prepared) {
+                            PlayerService.seekBy(deltaMs)
+                        } else if (audioUri.isNotEmpty()) {
+                            val clamped = (savedPositionMs + deltaMs)
+                                .coerceIn(0, effectiveDurationMs.coerceAtLeast(0))
+                            savedPositionMs = clamped
+                            prefs().edit().putInt("pos|$audioUri", clamped).apply()
+                        }
+                    }
+                )
+
+                if (showInfoDialog) {
+                    CommandsInfoDialog(onDismiss = { showInfoDialog = false })
+                }
+            }
         }
-        files.keys.forEach { key ->
-            val b = button("") {
-                picking = key
-                pick.launch(
-                    arrayOf(if (key == "audio") "audio/*" else if (key == "text") "text/*" else "*/*")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshFromPrefs()
+    }
+
+    private fun refreshFromPrefs() {
+        isDarkMode = darkMode()
+        audioUri = setting("audio")
+        textUri = setting("text")
+        ankerUri = setting("anker")
+        modelName = setting("model")
+        savedPositionMs = if (audioUri.isNotEmpty()) prefs().getInt("pos|$audioUri", 0) else 0
+    }
+
+    private fun startPlaybackService() {
+        if (audioUri.isEmpty() || textUri.isEmpty() || ankerUri.isEmpty() || modelName.isBlank()) {
+            uiErrorMessage = "Bitte alle Dateien wählen und ein Modell in den Einstellungen eintragen."
+            return
+        }
+        uiErrorMessage = null
+        askPermissions.launch(
+            buildList {
+                add(Manifest.permission.RECORD_AUDIO)
+                add(Manifest.permission.POST_NOTIFICATIONS)
+                if (Build.VERSION.SDK_INT >= 37) {
+                    add(Manifest.permission.ACCESS_LOCAL_NETWORK)
+                }
+            }.toTypedArray()
+        )
+    }
+
+    private fun readAudioDurationMs(uriString: String): Int = runCatching {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(this, Uri.parse(uriString))
+            retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toIntOrNull() ?: 0
+        } finally {
+            retriever.release()
+        }
+    }.getOrDefault(0)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MainScreen(
+    playerState: PlayerService.PlayerState,
+    uiErrorMessage: String?,
+    audioUri: String,
+    effectivePositionMs: Int,
+    effectiveDurationMs: Int,
+    followText: Boolean,
+    onToggleFollowText: () -> Unit,
+    onOpenInfo: () -> Unit,
+    transcript: Transcript?,
+    transcriptError: String?,
+    onOpenSettings: () -> Unit,
+    onPlayPauseOrStart: () -> Unit,
+    onStopService: () -> Unit,
+    onSeekTo: (Int) -> Unit,
+    onSeekBy: (Int) -> Unit
+) {
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Qari") },
+                actions = {
+                    FilterChip(
+                        selected = followText,
+                        onClick = onToggleFollowText,
+                        label = { Text("Text") },
+                        modifier = Modifier.padding(end = 4.dp)
+                    )
+                    IconButton(onClick = onOpenInfo) {
+                        InfoIcon(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    IconButton(onClick = onOpenSettings) {
+                        SettingsGearIcon(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // Status & Service Card
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = uiErrorMessage ?: playerState.status,
+                            style = MaterialTheme.typography.titleMedium,
+                            color = if (uiErrorMessage != null) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            }
+                        )
+                        val fileName = if (audioUri.isEmpty()) "Keine Audio gewählt"
+                        else Uri.parse(audioUri).lastPathSegment ?: audioUri
+                        Text(
+                            text = fileName,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    if (playerState.running) {
+                        OutlinedButton(onClick = onStopService) {
+                            Text("Beenden")
+                        }
+                    }
+                }
+            }
+
+            // Optional Transcript Follower
+            if (followText) {
+                ElevatedCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
+                    TranscriptFollowerView(
+                        transcript = transcript,
+                        transcriptError = transcriptError,
+                        positionMs = effectivePositionMs,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp)
+                    )
+                }
+            } else {
+                Spacer(modifier = Modifier.weight(1f))
+            }
+
+            // Audio SeekBar + Transport Controls
+            PlayerControlsCard(
+                running = playerState.running,
+                isPlaying = playerState.running && playerState.playWanted,
+                positionMs = effectivePositionMs,
+                durationMs = effectiveDurationMs,
+                canControlAudio = audioUri.isNotEmpty(),
+                onPlayPauseOrStart = onPlayPauseOrStart,
+                onSeekTo = onSeekTo,
+                onSeekBy = onSeekBy
+            )
+        }
+    }
+}
+
+@Composable
+private fun TranscriptFollowerView(
+    transcript: Transcript?,
+    transcriptError: String?,
+    positionMs: Int,
+    modifier: Modifier = Modifier
+) {
+    if (transcriptError != null) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Text(
+                text = transcriptError,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center
+            )
+        }
+        return
+    }
+
+    if (transcript == null) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            CircularProgressIndicator()
+        }
+        return
+    }
+
+    val chunkSize = 35
+    val words = transcript.wordList
+    val chunkCount = (words.size + chunkSize - 1) / chunkSize
+    val currentWordIndex = remember(transcript, positionMs) {
+        transcript.indexAt(positionMs / 1000.0).coerceIn(0, (words.size - 1).coerceAtLeast(0))
+    }
+    val activeChunkIndex = currentWordIndex / chunkSize
+    val listState = rememberLazyListState()
+
+    LaunchedEffect(activeChunkIndex) {
+        if (activeChunkIndex in 0 until chunkCount) {
+            listState.animateScrollToItem(activeChunkIndex)
+        }
+    }
+
+    val highlightBg = MaterialTheme.colorScheme.primaryContainer
+    val highlightFg = MaterialTheme.colorScheme.onPrimaryContainer
+    val normalFg = MaterialTheme.colorScheme.onSurface
+    val skippedFg = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+
+    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+        LazyColumn(
+            state = listState,
+            modifier = modifier,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            itemsIndexed((0 until chunkCount).toList()) { _, chunkIdx ->
+                val start = chunkIdx * chunkSize
+                val end = minOf(words.size, start + chunkSize)
+                val annotated = remember(
+                    words,
+                    start,
+                    end,
+                    if (chunkIdx == activeChunkIndex) currentWordIndex else -1,
+                    highlightBg,
+                    highlightFg,
+                    normalFg,
+                    skippedFg
+                ) {
+                    buildAnnotatedString {
+                        for (i in start until end) {
+                            if (i > start) append(" ")
+                            val style = when {
+                                i == currentWordIndex -> SpanStyle(
+                                    background = highlightBg,
+                                    color = highlightFg,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                transcript.isSkipped(i) -> SpanStyle(color = skippedFg)
+                                else -> SpanStyle(color = normalFg)
+                            }
+                            withStyle(style) {
+                                append(words[i])
+                            }
+                        }
+                    }
+                }
+                Text(
+                    text = annotated,
+                    style = MaterialTheme.typography.titleLarge.copy(
+                        lineHeight = 36.sp
+                    ),
+                    modifier = Modifier.fillMaxWidth()
                 )
             }
-            buttons[key] = b
-            column.addView(b)
-            label(key)
         }
-        listOf(
-            "url" to "Ollama-Adresse", "model" to "Modell",
-            "lang" to "Zielsprache (de, tr, en …)",
-            "pText" to "Prompt Abschnitt", "pWort" to "Prompt Wort"
-        ).forEach { (key, title) ->
-            column.addView(TextView(this).apply { text = title })
-            val field = EditText(this).apply { setText(setting(key)) }
-            fields[key] = field
-            column.addView(field)
-        }
-        column.addView(button("Start") {
-            save()
-            if (files.keys.any { setting(it).isEmpty() } || setting("model").isBlank()) {
-                statusView.text = "Bitte alle Dateien wählen und ein Modell eintragen."
-            } else askPermissions.launch(
-                buildList {
-                    add(Manifest.permission.RECORD_AUDIO)
-                    add(Manifest.permission.POST_NOTIFICATIONS)
-                    if (android.os.Build.VERSION.SDK_INT >= 37) {
-                        add(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                    }
-                }.toTypedArray()
+    }
+}
+
+@Composable
+private fun PlayerControlsCard(
+    running: Boolean,
+    isPlaying: Boolean,
+    positionMs: Int,
+    durationMs: Int,
+    canControlAudio: Boolean,
+    onPlayPauseOrStart: () -> Unit,
+    onSeekTo: (Int) -> Unit,
+    onSeekBy: (Int) -> Unit
+) {
+    var dragging by remember { mutableStateOf(false) }
+    var dragPositionMs by remember { mutableFloatStateOf(0f) }
+
+    val sliderMax = durationMs.coerceAtLeast(1).toFloat()
+    val displayPosMs = if (dragging) dragPositionMs.roundToInt() else positionMs
+
+    ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Slider(
+                value = displayPosMs.toFloat().coerceIn(0f, sliderMax),
+                onValueChange = { newValue ->
+                    dragging = true
+                    dragPositionMs = newValue
+                },
+                onValueChangeFinished = {
+                    val target = dragPositionMs.roundToInt()
+                    dragging = false
+                    onSeekTo(target)
+                },
+                valueRange = 0f..sliderMax,
+                enabled = durationMs > 0,
+                modifier = Modifier.fillMaxWidth()
             )
-        })
-        column.addView(button("Beenden") { stopService(Intent(this, PlayerService::class.java)) })
-        column.addView(button("Ollama-Log teilen") {
-            val share = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "Qari Ollama-Diagnose")
-                putExtra(Intent.EXTRA_TEXT, ollamaLogText())
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = formatDurationMs(displayPosMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = formatDurationMs(durationMs),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            startActivity(Intent.createChooser(share, "Diagnose senden"))
-        })
-        statusView = TextView(this).apply { textSize = 18f }
-        column.addView(statusView)
-        setContentView(FrameLayout(this).apply {
-            fitsSystemWindows = true
-            addView(ScrollView(this@MainActivity).apply { addView(column) })
-        })
-    }
 
-    private fun save() {
-        val editor = prefs().edit()
-        fields.forEach { (key, field) -> editor.putString(key, field.text.toString()) }
-        editor.apply()
-    }
+            Spacer(modifier = Modifier.height(4.dp))
 
-    override fun onSaveInstanceState(outState: Bundle) {
-        outState.putString("picking", picking)
-        super.onSaveInstanceState(outState)
-    }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = { onSeekBy(-10_000) },
+                    enabled = canControlAudio && durationMs > 0
+                ) {
+                    Text("◀◀ 10s")
+                }
 
-    override fun onStart() {
-        super.onStart()
-        statusView.text = PlayerService.status
-        PlayerService.listener = { statusView.text = it }
-    }
+                Button(
+                    onClick = onPlayPauseOrStart,
+                    shape = CircleShape,
+                    modifier = Modifier.size(64.dp),
+                    contentPadding = PaddingValues(0.dp)
+                ) {
+                    if (running && isPlaying) {
+                        PauseIcon(
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    } else {
+                        PlayIcon(
+                            color = MaterialTheme.colorScheme.onPrimary,
+                            modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
 
-    override fun onStop() {
-        save()
-        PlayerService.listener = null
-        super.onStop()
+                FilledTonalButton(
+                    onClick = { onSeekBy(10_000) },
+                    enabled = canControlAudio && durationMs > 0
+                ) {
+                    Text("10s ▶▶")
+                }
+            }
+        }
     }
+}
+
+@Composable
+private fun PlayIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val path = Path().apply {
+            moveTo(size.width * 0.25f, size.height * 0.15f)
+            lineTo(size.width * 0.85f, size.height * 0.5f)
+            lineTo(size.width * 0.25f, size.height * 0.85f)
+            close()
+        }
+        drawPath(path = path, color = color)
+    }
+}
+
+@Composable
+private fun PauseIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val barWidth = size.width * 0.24f
+        val barHeight = size.height * 0.7f
+        val top = size.height * 0.15f
+        val radius = CornerRadius(barWidth * 0.25f, barWidth * 0.25f)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(size.width * 0.22f, top),
+            size = Size(barWidth, barHeight),
+            cornerRadius = radius
+        )
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(size.width * 0.54f, top),
+            size = Size(barWidth, barHeight),
+            cornerRadius = radius
+        )
+    }
+}
+
+@Composable
+private fun SettingsGearIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val stroke = size.minDimension * 0.11f
+        val outerR = size.minDimension * 0.34f
+        val innerR = size.minDimension * 0.14f
+        drawCircle(
+            color = color,
+            radius = outerR,
+            center = center,
+            style = Stroke(width = stroke)
+        )
+        drawCircle(
+            color = color,
+            radius = innerR,
+            center = center
+        )
+        for (i in 0 until 8) {
+            val angle = i * Math.PI / 4.0
+            val cos = kotlin.math.cos(angle).toFloat()
+            val sin = kotlin.math.sin(angle).toFloat()
+            drawLine(
+                color = color,
+                start = Offset(center.x + cos * (outerR * 0.9f), center.y + sin * (outerR * 0.9f)),
+                end = Offset(center.x + cos * (size.minDimension * 0.46f), center.y + sin * (size.minDimension * 0.46f)),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+@Composable
+private fun InfoIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val stroke = size.minDimension * 0.09f
+        drawCircle(
+            color = color,
+            radius = size.minDimension * 0.42f,
+            center = center,
+            style = Stroke(width = stroke)
+        )
+        drawCircle(
+            color = color,
+            radius = size.minDimension * 0.065f,
+            center = Offset(center.x, size.height * 0.30f)
+        )
+        drawLine(
+            color = color,
+            start = Offset(center.x, size.height * 0.44f),
+            end = Offset(center.x, size.height * 0.72f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun CommandsInfoDialog(onDismiss: () -> Unit) {
+    val commands = listOf(
+        "„stopp“ / „stop“" to "Pausiert die Wiedergabe oder bricht die aktuelle Aktion ab.",
+        "„weiter“" to "Setzt die Audiowiedergabe fort.",
+        "„übersetzen“" to "Pausiert das Audio, übersetzt den aktuellen Abschnitt (ca. 2–3 Sätze) und liest die Übersetzung vor.",
+        "„wort“" to "Nach dem Piepton das gesuchte arabische Wort sprechen – die App sucht es im Kontext und erklärt die Bedeutung.",
+        "„nein“" to "Wechselt nach „wort“ zum nächsten möglichen Treffer, falls das falsche Wort erkannt wurde."
+    )
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Sprachbefehle") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                commands.forEach { (cmd, desc) ->
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = cmd,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = desc,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Schließen")
+            }
+        }
+    )
 }

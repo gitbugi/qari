@@ -43,6 +43,13 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".SettingsActivity"
+            android:exported="false"
+            android:label="Einstellungen"
+            android:theme="@style/Theme.Qari"
+            android:windowSoftInputMode="adjustResize" />
+
         <service
             android:name=".PlayerService"
             android:exported="false"

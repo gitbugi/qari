@@ -54,6 +54,35 @@ val DEFAULTS = mapOf(
 
 fun Context.prefs() = getSharedPreferences("qari", Context.MODE_PRIVATE)
 fun Context.setting(key: String) = prefs().getString(key, null) ?: DEFAULTS[key] ?: ""
+fun Context.darkMode(): Boolean = prefs().getBoolean("darkMode", true)
+fun Context.setDarkMode(enabled: Boolean) = prefs().edit().putBoolean("darkMode", enabled).apply()
+
+fun Context.afterTranslationMode(): String =
+    prefs().getString("afterTranslationMode", "seconds") ?: "seconds"
+
+fun Context.setAfterTranslationMode(mode: String) =
+    prefs().edit().putString("afterTranslationMode", mode).apply()
+
+fun Context.afterTranslationSeconds(): Int =
+    prefs().getInt("afterTranslationSeconds", 5).coerceIn(1, 120)
+
+fun Context.setAfterTranslationSeconds(seconds: Int) =
+    prefs().edit().putInt("afterTranslationSeconds", seconds.coerceIn(1, 120)).apply()
+
+fun Context.translateSentences(): Int =
+    prefs().getInt("translateSentences", 2).coerceIn(1, 20)
+
+fun Context.setTranslateSentences(count: Int) =
+    prefs().edit().putInt("translateSentences", count.coerceIn(1, 20)).apply()
+
+fun formatDurationMs(ms: Int): String {
+    val totalSeconds = max(0, ms / 1000)
+    val hours = totalSeconds / 3600
+    val minutes = (totalSeconds % 3600) / 60
+    val seconds = totalSeconds % 60
+    return if (hours > 0) String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+    else String.format(Locale.US, "%02d:%02d", minutes, seconds)
+}
 
 fun ollama(context: Context, url: String, model: String, prompt: String): String {
     val baseUrl = url.trim().trimEnd('/')
@@ -186,13 +215,30 @@ class Transcript(text: String, json: String) {
         }
     }
 
+    val wordList: List<String>
+        get() = words
+
+    fun isSkipped(index: Int): Boolean = skipped.getOrElse(index) { false }
+
     fun indexAt(seconds: Double): Int {
         val k = anchors.indexOfLast { it.first <= seconds }
         if (k < 0) return anchors.first().second
         if (k == anchors.lastIndex) return anchors[k].second
         val (t0, i0) = anchors[k]
         val (t1, i1) = anchors[k + 1]
+        if (t1 <= t0) return i0
         return i0 + ((i1 - i0) * (seconds - t0) / (t1 - t0)).toInt()
+    }
+
+    fun timeAt(wordIndex: Int): Double? {
+        if (anchors.isEmpty()) return null
+        val k = anchors.indexOfLast { it.second <= wordIndex }
+        if (k < 0) return anchors.first().first
+        if (k == anchors.lastIndex) return anchors[k].first
+        val (t0, i0) = anchors[k]
+        val (t1, i1) = anchors[k + 1]
+        if (i1 <= i0) return t0
+        return t0 + (t1 - t0) * (wordIndex - i0).toDouble() / (i1 - i0)
     }
 
     private fun range(from: Int, to: Int) =
@@ -200,15 +246,39 @@ class Transcript(text: String, json: String) {
 
     fun window(c: Int) = range(c - 40, c + 8).map { words[it] }
 
-    /** Etwa 2–3 Sätze um die aktuelle Stelle, möglichst an Satzzeichen begrenzt. */
-    fun section(c: Int): String {
+    /** Anfangswort-Index des aktuellen Satzes um die Stelle c. */
+    fun sentenceStartIndex(c: Int): Int {
+        if (words.isEmpty()) return 0
         fun ends(k: Int) = words[k].last() in ".؟!؛"
-        var s = max(0, c - 20)
-        var e = min(words.lastIndex, c + 8)
+        var s = c.coerceIn(0, words.lastIndex)
         var n = 0
-        while (s > 0 && n++ < 10 && !ends(s - 1)) s--
-        n = 0
-        while (e < words.lastIndex && n++ < 10 && !ends(e)) e++
+        while (s > 0 && n++ < 50 && !ends(s - 1)) s--
+        return s
+    }
+
+    /** [sentenceCount] Sätze bis einschließlich des aktuellen Satzes um die Stelle c. */
+    fun section(c: Int, sentenceCount: Int = 2): String {
+        if (words.isEmpty()) return ""
+        val targetSentences = sentenceCount.coerceAtLeast(1)
+        fun ends(k: Int) = words[k].last() in ".؟!؛"
+        val clamped = c.coerceIn(0, words.lastIndex)
+
+        var e = clamped
+        var forward = 0
+        while (e < words.lastIndex && forward++ < 60 && !ends(e)) e++
+
+        var s = clamped
+        var remaining = targetSentences
+        var backward = 0
+        val maxBackward = targetSentences * 50
+        while (s > 0 && backward < maxBackward) {
+            if (ends(s - 1)) {
+                remaining--
+                if (remaining <= 0) break
+            }
+            s--
+            backward++
+        }
         return range(s, e).joinToString(" ") { words[it] }
     }
 
