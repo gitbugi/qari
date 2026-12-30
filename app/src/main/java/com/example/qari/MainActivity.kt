@@ -16,7 +16,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -33,10 +35,13 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.qari.ui.theme.QariTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -56,6 +61,7 @@ class MainActivity : ComponentActivity() {
     private var savedPositionMs by mutableIntStateOf(0)
     private var playbackSpeed by mutableFloatStateOf(1.0f)
     private var uiErrorMessage by mutableStateOf<String?>(null)
+    private var customCommands by mutableStateOf<List<CustomVoiceCommand>>(emptyList())
 
     private val askPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -79,6 +85,7 @@ class MainActivity : ComponentActivity() {
                 val playerState by PlayerService.state.collectAsState()
                 var followText by remember { mutableStateOf(false) }
                 var showInfoDialog by remember { mutableStateOf(false) }
+                var showCustomCommandsDialog by remember { mutableStateOf(false) }
 
                 var metadataDurationMs by remember { mutableIntStateOf(0) }
                 LaunchedEffect(currentSourceMode, audioUri) {
@@ -162,6 +169,7 @@ class MainActivity : ComponentActivity() {
                     playbackSpeed = effectiveSpeed,
                     followText = followText,
                     onToggleFollowText = { followText = !followText },
+                    onOpenCustomCommands = { showCustomCommandsDialog = true },
                     onOpenInfo = { showInfoDialog = true },
                     transcript = transcript,
                     transcriptError = transcriptError,
@@ -210,6 +218,17 @@ class MainActivity : ComponentActivity() {
                 if (showInfoDialog) {
                     CommandsInfoDialog(onDismiss = { showInfoDialog = false })
                 }
+                if (showCustomCommandsDialog) {
+                    CustomCommandsDialog(
+                        commands = customCommands,
+                        onSaveCommands = { updated ->
+                            customCommands = updated
+                            setCustomVoiceCommands(updated)
+                            PlayerService.reloadCommands()
+                        },
+                        onDismiss = { showCustomCommandsDialog = false }
+                    )
+                }
             }
         }
     }
@@ -229,6 +248,7 @@ class MainActivity : ComponentActivity() {
         srtUri = srtUri()
         modelName = setting("model")
         playbackSpeed = playbackSpeed()
+        customCommands = customVoiceCommands()
         val key = positionKeyForSource(currentSourceMode, audioUri, youtubeUrlText)
         savedPositionMs = if (
             (currentSourceMode == SOURCE_MODE_YOUTUBE && youtubeUrlText.isNotBlank()) ||
@@ -286,6 +306,7 @@ private fun MainScreen(
     playbackSpeed: Float,
     followText: Boolean,
     onToggleFollowText: () -> Unit,
+    onOpenCustomCommands: () -> Unit,
     onOpenInfo: () -> Unit,
     transcript: Transcript?,
     transcriptError: String?,
@@ -307,6 +328,12 @@ private fun MainScreen(
                         label = { Text("Text") },
                         modifier = Modifier.padding(end = 4.dp)
                     )
+                    IconButton(onClick = onOpenCustomCommands) {
+                        VoiceCommandsIcon(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                     IconButton(onClick = onOpenInfo) {
                         InfoIcon(
                             color = MaterialTheme.colorScheme.onSurface,
@@ -718,6 +745,340 @@ private fun InfoIcon(color: Color, modifier: Modifier = Modifier) {
             strokeWidth = stroke,
             cap = StrokeCap.Round
         )
+    }
+}
+
+@Composable
+private fun VoiceCommandsIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val stroke = size.minDimension * 0.095f
+        val capsuleWidth = w * 0.34f
+        val capsuleHeight = h * 0.44f
+        val capsuleLeft = (w - capsuleWidth) / 2f
+        val capsuleTop = h * 0.10f
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(capsuleLeft, capsuleTop),
+            size = Size(capsuleWidth, capsuleHeight),
+            cornerRadius = CornerRadius(capsuleWidth / 2f, capsuleWidth / 2f),
+            style = Stroke(width = stroke)
+        )
+        drawArc(
+            color = color,
+            startAngle = 0f,
+            sweepAngle = 180f,
+            useCenter = false,
+            topLeft = Offset(w * 0.22f, h * 0.28f),
+            size = Size(w * 0.56f, h * 0.42f),
+            style = Stroke(width = stroke, cap = StrokeCap.Round)
+        )
+        drawLine(
+            color = color,
+            start = Offset(w * 0.5f, h * 0.70f),
+            end = Offset(w * 0.5f, h * 0.87f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+        drawLine(
+            color = color,
+            start = Offset(w * 0.32f, h * 0.87f),
+            end = Offset(w * 0.68f, h * 0.87f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round
+        )
+    }
+}
+
+@Composable
+private fun CustomCommandsDialog(
+    commands: List<CustomVoiceCommand>,
+    onSaveCommands: (List<CustomVoiceCommand>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var isAdding by remember { mutableStateOf(false) }
+    var commandText by remember { mutableStateOf("") }
+    var promptText by remember { mutableStateOf("") }
+    var commandError by remember { mutableStateOf<String?>(null) }
+    var promptError by remember { mutableStateOf<String?>(null) }
+
+    fun startAdd() {
+        editingId = null
+        isAdding = true
+        commandText = ""
+        promptText = ""
+        commandError = null
+        promptError = null
+    }
+
+    fun startEdit(item: CustomVoiceCommand) {
+        editingId = item.id
+        isAdding = false
+        commandText = item.command
+        promptText = item.prompt
+        commandError = null
+        promptError = null
+    }
+
+    fun cancelEdit() {
+        editingId = null
+        isAdding = false
+        commandError = null
+        promptError = null
+    }
+
+    fun insertPlaceholder(token: String) {
+        promptText = when {
+            promptText.isEmpty() -> token
+            promptText.last().isWhitespace() -> "$promptText$token"
+            else -> "$promptText $token"
+        }
+        promptError = null
+    }
+
+    fun saveEdit() {
+        val normalized = normalizeVoiceCommand(commandText)
+        val duplicate = commands.any {
+            it.id != editingId && normalizeVoiceCommand(it.command) == normalized
+        }
+        val cmdErr = when {
+            normalized.isBlank() -> "Bitte einen Sprachbefehl eingeben."
+            normalized in BUILTIN_VOICE_COMMANDS -> "Dieser Befehl ist bereits als Standardbefehl reserviert."
+            duplicate -> "Dieser Sprachbefehl existiert bereits."
+            else -> null
+        }
+        val pErr = if (promptText.isBlank()) "Bitte einen Prompt eingeben." else null
+        commandError = cmdErr
+        promptError = pErr
+        if (cmdErr != null || pErr != null) return
+
+        val updated = if (isAdding) {
+            commands + CustomVoiceCommand(
+                command = commandText.trim(),
+                prompt = promptText.trim(),
+                enabled = true
+            )
+        } else {
+            commands.map {
+                if (it.id == editingId) {
+                    it.copy(command = commandText.trim(), prompt = promptText.trim())
+                } else it
+            }
+        }
+        onSaveCommands(updated)
+        cancelEdit()
+    }
+
+    val inEditor = isAdding || editingId != null
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.94f)
+                .heightIn(max = 680.dp),
+            shape = MaterialTheme.shapes.extraLarge,
+            tonalElevation = 6.dp
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = when {
+                        isAdding -> "Neuer Sprachbefehl"
+                        editingId != null -> "Sprachbefehl bearbeiten"
+                        else -> "Eigene Sprachbefehle"
+                    },
+                    style = MaterialTheme.typography.headlineSmall
+                )
+
+                if (inEditor) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = commandText,
+                            onValueChange = {
+                                commandText = it
+                                commandError = null
+                            },
+                            label = { Text("Sprachbefehl (z. B. grammatik)") },
+                            singleLine = true,
+                            isError = commandError != null,
+                            supportingText = commandError?.let { err -> { Text(err) } },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        OutlinedTextField(
+                            value = promptText,
+                            onValueChange = {
+                                promptText = it
+                                promptError = null
+                            },
+                            label = { Text("Ollama-Prompt") },
+                            minLines = 4,
+                            maxLines = 8,
+                            isError = promptError != null,
+                            supportingText = promptError?.let { err -> { Text(err) } },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            listOf("{text}", "{wort}", "{sprache}").forEach { token ->
+                                AssistChip(
+                                    onClick = { insertPlaceholder(token) },
+                                    label = { Text("+ $token") }
+                                )
+                            }
+                        }
+
+                        Text(
+                            text = "Platzhalter: {text} übergibt den aktuellen Textabschnitt (wie „übersetzen“). " +
+                                "{wort} nimmt nach dem Piepton ein arabisches Wort auf (wie „wort“). " +
+                                "{sprache} setzt die eingestellte Zielsprache ein.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End
+                    ) {
+                        TextButton(onClick = { cancelEdit() }) {
+                            Text("Abbrechen")
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Button(onClick = { saveEdit() }) {
+                            Text("Speichern")
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Separat von den Standardbefehlen. Platzhalter: {text}, {wort}, {sprache}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+
+                    if (commands.isEmpty()) {
+                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = "Noch keine eigenen Sprachbefehle angelegt. Tippe auf „Neuer Befehl“, " +
+                                    "um einen individuellen Sprachbefehl mit eigenem Ollama-Prompt zu erstellen.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            commands.forEach { item ->
+                                val modeLabel = when {
+                                    item.prompt.contains("{wort}") -> "Wort ({wort})"
+                                    item.prompt.contains("{text}") -> "Text ({text})"
+                                    else -> "Direkt"
+                                }
+                                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = "„${item.command}“",
+                                                    style = MaterialTheme.typography.titleMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(
+                                                    text = modeLabel,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            Switch(
+                                                checked = item.enabled,
+                                                onCheckedChange = { checked ->
+                                                    onSaveCommands(
+                                                        commands.map {
+                                                            if (it.id == item.id) it.copy(enabled = checked)
+                                                            else it
+                                                        }
+                                                    )
+                                                }
+                                            )
+                                        }
+                                        Text(
+                                            text = item.prompt,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            TextButton(onClick = { startEdit(item) }) {
+                                                Text("Bearbeiten")
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    onSaveCommands(commands.filterNot { it.id == item.id })
+                                                },
+                                                colors = ButtonDefaults.textButtonColors(
+                                                    contentColor = MaterialTheme.colorScheme.error
+                                                )
+                                            ) {
+                                                Text("Löschen")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilledTonalButton(onClick = { startAdd() }) {
+                            Text("+ Neuer Befehl")
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text("Schließen")
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

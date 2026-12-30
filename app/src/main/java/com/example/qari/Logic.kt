@@ -19,6 +19,7 @@ import java.io.PrintWriter
 import java.io.StringWriter
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -82,6 +83,78 @@ fun Context.voiceBackSeconds(): Int =
 
 fun Context.setVoiceBackSeconds(seconds: Int) =
     prefs().edit().putInt("voiceBackSeconds", seconds.coerceIn(1, 300)).apply()
+
+val BUILTIN_VOICE_COMMANDS = listOf(
+    "stopp", "stop", "weiter", "zurück", "übersetzen", "wort", "nein"
+)
+
+data class CustomVoiceCommand(
+    val id: String = UUID.randomUUID().toString(),
+    val command: String,
+    val prompt: String,
+    val enabled: Boolean = true
+)
+
+fun normalizeVoiceCommand(raw: String): String =
+    raw.trim().replace(Regex("\\s+"), " ").lowercase(Locale.GERMAN)
+
+fun parseCustomVoiceCommands(json: String?): List<CustomVoiceCommand> {
+    if (json.isNullOrBlank()) return emptyList()
+    return runCatching {
+        val array = JSONArray(json)
+        buildList {
+            for (i in 0 until array.length()) {
+                val obj = array.optJSONObject(i) ?: continue
+                val command = obj.optString("command").trim()
+                val prompt = obj.optString("prompt")
+                if (command.isBlank() || prompt.isBlank()) continue
+                val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                val enabled = obj.optBoolean("enabled", true)
+                add(CustomVoiceCommand(id = id, command = command, prompt = prompt, enabled = enabled))
+            }
+        }
+    }.getOrDefault(emptyList())
+}
+
+fun serializeCustomVoiceCommands(commands: List<CustomVoiceCommand>): String {
+    val array = JSONArray()
+    commands.forEach { cmd ->
+        array.put(
+            JSONObject()
+                .put("id", cmd.id)
+                .put("command", cmd.command.trim())
+                .put("prompt", cmd.prompt)
+                .put("enabled", cmd.enabled)
+        )
+    }
+    return array.toString()
+}
+
+fun Context.customVoiceCommands(): List<CustomVoiceCommand> =
+    parseCustomVoiceCommands(prefs().getString("customVoiceCommands", null))
+
+fun Context.setCustomVoiceCommands(commands: List<CustomVoiceCommand>) {
+    prefs().edit()
+        .putString("customVoiceCommands", serializeCustomVoiceCommands(commands))
+        .apply()
+}
+
+fun buildVoskGrammar(customCommands: List<CustomVoiceCommand>): String {
+    val phrases = (BUILTIN_VOICE_COMMANDS + customCommands
+        .filter { it.enabled }
+        .map { normalizeVoiceCommand(it.command) }
+        .filter { it.isNotBlank() })
+        .distinct() + "[unk]"
+    return JSONArray(phrases).toString()
+}
+
+fun formatOllamaPrompt(template: String, langTag: String, word: String, text: String): String {
+    val languageName = Locale.forLanguageTag(langTag.trim()).getDisplayLanguage(Locale.GERMAN)
+    return template
+        .replace("{sprache}", languageName)
+        .replace("{wort}", word)
+        .replace("{text}", text)
+}
 
 const val SOURCE_MODE_FILES = "files"
 const val SOURCE_MODE_YOUTUBE = "youtube"

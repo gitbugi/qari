@@ -42,8 +42,6 @@ class PlayerService : Service() {
         private const val CHANNEL = "player"
         private const val RATE = 16000
         private const val MODEL = "model-de"
-        private const val GRAMMAR =
-            """["stopp", "stop", "weiter", "zurück", "übersetzen", "wort", "nein", "[unk]"]"""
         var status = "Nicht gestartet"
             private set
         var listener: ((String) -> Unit)? = null
@@ -68,6 +66,10 @@ class PlayerService : Service() {
 
         fun setSpeed(speed: Float) {
             instance?.let { service -> service.main.post { service.handleSetSpeed(speed) } }
+        }
+
+        fun reloadCommands() {
+            instance?.reloadGrammar = true
         }
     }
 
@@ -96,8 +98,10 @@ class PlayerService : Service() {
     private var word = 0          // Wortnummer beim letzten Befehl
     private var hits = emptyList<String>()
     private var hit = 0
+    private var activeWordPrompt: String? = null
     @Volatile private var capture: ByteArrayOutputStream? = null
     @Volatile private var listening = false
+    @Volatile private var reloadGrammar = false
     private var micThread: Thread? = null
     private var running = false
     @Volatile private var extracting = false
@@ -379,6 +383,7 @@ class PlayerService : Service() {
         log("Erkannt: $text")
         when (text) {
             "stopp", "stop", "weiter" -> {
+                activeWordPrompt = null
                 cancel()
                 busy = false
                 playWanted = text == "weiter"
@@ -386,6 +391,7 @@ class PlayerService : Service() {
                 sync()
             }
             "zurück" -> {
+                activeWordPrompt = null
                 cancel()
                 busy = false
                 beep()
@@ -393,11 +399,13 @@ class PlayerService : Service() {
                 sync()
             }
             "übersetzen" -> {
+                activeWordPrompt = null
                 begin()
                 val section = transcript?.section(word, translateSentences()) ?: return
-                ask("pText", "", section)
+                askPrompt(setting("pText"), "", section)
             }
             "wort" -> {
+                activeWordPrompt = null
                 begin()
                 capture = ByteArrayOutputStream()
             }
@@ -406,15 +414,33 @@ class PlayerService : Service() {
                 hit++
                 speakHit()
             }
+            else -> {
+                val normalized = normalizeVoiceCommand(text)
+                val custom = customVoiceCommands().firstOrNull {
+                    it.enabled && normalizeVoiceCommand(it.command) == normalized
+                } ?: return
+                if (custom.prompt.contains("{wort}")) {
+                    activeWordPrompt = custom.prompt
+                    begin()
+                    capture = ByteArrayOutputStream()
+                } else {
+                    activeWordPrompt = null
+                    begin()
+                    val section = transcript?.section(word, translateSentences()).orEmpty()
+                    if (custom.prompt.contains("{text}") && section.isBlank()) {
+                        speak("Kein Text geladen", "de")
+                        return
+                    }
+                    askPrompt(custom.prompt, "", section)
+                }
+            }
         }
     }
 
-    private fun ask(promptKey: String, w: String, text: String) {
+    private fun askPrompt(template: String, w: String, text: String) {
         val id = job
         val lang = setting("lang").trim()
-        val prompt = setting(promptKey)
-            .replace("{sprache}", Locale.forLanguageTag(lang).getDisplayLanguage(Locale.GERMAN))
-            .replace("{wort}", w).replace("{text}", text)
+        val prompt = formatOllamaPrompt(template, lang, w, text)
         val url = setting("url")
         val model = setting("model")
         thread {
@@ -446,7 +472,7 @@ class PlayerService : Service() {
         }
         log("Treffer: $w")
         speak(w, "ar", last = false)
-        ask("pWort", w, transcript?.section(word) ?: "")
+        askPrompt(activeWordPrompt ?: setting("pWort"), w, transcript?.section(word) ?: "")
     }
 
     private fun recognizeArabic(data: ByteArray) {
@@ -513,7 +539,11 @@ class PlayerService : Service() {
         micThread = thread {
             try {
                 Model(copyModel().absolutePath).use { model ->
-                    Recognizer(model, RATE.toFloat(), GRAMMAR).use { record(it) }
+                    while (listening) {
+                        reloadGrammar = false
+                        val grammar = buildVoskGrammar(customVoiceCommands())
+                        Recognizer(model, RATE.toFloat(), grammar).use { record(it) }
+                    }
                 }
             } catch (e: Throwable) {
                 Log.e("qari", "Spracherkennung", e)
@@ -535,12 +565,13 @@ class PlayerService : Service() {
         try {
             mic.startRecording()
             main.post {
+                val wasReady = micReady
                 micReady = true
                 sync()
-                log("Bereit")
+                if (!wasReady) log("Bereit")
             }
             val buffer = ShortArray(RATE / 10)
-            while (listening) {
+            while (listening && !reloadGrammar) {
                 val n = mic.read(buffer, 0, buffer.size)
                 if (n < 0) error("Mikrofonfehler $n")
                 val out = capture
