@@ -46,9 +46,12 @@ import kotlin.math.roundToInt
 class MainActivity : ComponentActivity() {
 
     private var isDarkMode by mutableStateOf(true)
+    private var currentSourceMode by mutableStateOf(SOURCE_MODE_FILES)
     private var audioUri by mutableStateOf("")
     private var textUri by mutableStateOf("")
     private var ankerUri by mutableStateOf("")
+    private var youtubeUrlText by mutableStateOf("")
+    private var srtUri by mutableStateOf("")
     private var modelName by mutableStateOf("")
     private var savedPositionMs by mutableIntStateOf(0)
     private var playbackSpeed by mutableFloatStateOf(1.0f)
@@ -78,28 +81,40 @@ class MainActivity : ComponentActivity() {
                 var showInfoDialog by remember { mutableStateOf(false) }
 
                 var metadataDurationMs by remember { mutableIntStateOf(0) }
-                LaunchedEffect(audioUri) {
-                    metadataDurationMs = if (audioUri.isNotEmpty()) {
+                LaunchedEffect(currentSourceMode, audioUri) {
+                    metadataDurationMs = if (currentSourceMode == SOURCE_MODE_FILES && audioUri.isNotEmpty()) {
                         withContext(Dispatchers.IO) { readAudioDurationMs(audioUri) }
                     } else 0
                 }
 
                 var transcript by remember { mutableStateOf<Transcript?>(null) }
                 var transcriptError by remember { mutableStateOf<String?>(null) }
-                LaunchedEffect(followText, textUri, ankerUri) {
+                LaunchedEffect(followText, currentSourceMode, textUri, ankerUri, srtUri) {
                     if (!followText) return@LaunchedEffect
-                    if (textUri.isEmpty() || ankerUri.isEmpty()) {
+                    if (currentSourceMode == SOURCE_MODE_YOUTUBE) {
+                        if (srtUri.isEmpty()) {
+                            transcript = null
+                            transcriptError = "Bitte eine SRT-Datei in den Einstellungen wählen."
+                            return@LaunchedEffect
+                        }
+                    } else if (textUri.isEmpty() || ankerUri.isEmpty()) {
                         transcript = null
                         transcriptError = "Bitte Text- und Anker-Dateien in den Einstellungen wählen."
                         return@LaunchedEffect
                     }
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
-                            val txt = contentResolver.openInputStream(Uri.parse(textUri))!!
-                                .bufferedReader().use { it.readText() }
-                            val json = contentResolver.openInputStream(Uri.parse(ankerUri))!!
-                                .bufferedReader().use { it.readText() }
-                            Transcript(txt, json)
+                            if (currentSourceMode == SOURCE_MODE_YOUTUBE) {
+                                val srt = contentResolver.openInputStream(Uri.parse(srtUri))!!
+                                    .bufferedReader().use { it.readText() }
+                                Transcript.fromSrt(srt)
+                            } else {
+                                val txt = contentResolver.openInputStream(Uri.parse(textUri))!!
+                                    .bufferedReader().use { it.readText() }
+                                val json = contentResolver.openInputStream(Uri.parse(ankerUri))!!
+                                    .bufferedReader().use { it.readText() }
+                                Transcript(txt, json)
+                            }
                         }
                     }
                     result.fold(
@@ -124,10 +139,24 @@ class MainActivity : ComponentActivity() {
                     if (playerState.running) playerState.speed
                     else playbackSpeed
 
+                val hasSource = if (currentSourceMode == SOURCE_MODE_YOUTUBE) {
+                    youtubeUrlText.isNotBlank()
+                } else {
+                    audioUri.isNotEmpty()
+                }
+                val sourceLabel = if (currentSourceMode == SOURCE_MODE_YOUTUBE) {
+                    youtubeUrlText.trim().ifEmpty { "Kein YouTube-Link gewählt" }
+                } else {
+                    if (audioUri.isEmpty()) "Keine Audio gewählt"
+                    else Uri.parse(audioUri).lastPathSegment ?: audioUri
+                }
+                val posKey = positionKeyForSource(currentSourceMode, audioUri, youtubeUrlText)
+
                 MainScreen(
                     playerState = playerState,
                     uiErrorMessage = uiErrorMessage,
-                    audioUri = audioUri,
+                    sourceLabel = sourceLabel,
+                    hasSource = hasSource,
                     effectivePositionMs = effectivePositionMs,
                     effectiveDurationMs = effectiveDurationMs,
                     playbackSpeed = effectiveSpeed,
@@ -153,19 +182,19 @@ class MainActivity : ComponentActivity() {
                         val clamped = targetMs.coerceIn(0, effectiveDurationMs.coerceAtLeast(0))
                         if (playerState.running && playerState.prepared) {
                             PlayerService.seekTo(clamped)
-                        } else if (audioUri.isNotEmpty()) {
+                        } else if (hasSource) {
                             savedPositionMs = clamped
-                            prefs().edit().putInt("pos|$audioUri", clamped).apply()
+                            prefs().edit().putInt(posKey, clamped).apply()
                         }
                     },
                     onSeekBy = { deltaMs ->
                         if (playerState.running && playerState.prepared) {
                             PlayerService.seekBy(deltaMs)
-                        } else if (audioUri.isNotEmpty()) {
+                        } else if (hasSource) {
                             val clamped = (savedPositionMs + deltaMs)
                                 .coerceIn(0, effectiveDurationMs.coerceAtLeast(0))
                             savedPositionMs = clamped
-                            prefs().edit().putInt("pos|$audioUri", clamped).apply()
+                            prefs().edit().putInt(posKey, clamped).apply()
                         }
                     },
                     onChangeSpeed = { newSpeed ->
@@ -192,17 +221,33 @@ class MainActivity : ComponentActivity() {
 
     private fun refreshFromPrefs() {
         isDarkMode = darkMode()
+        currentSourceMode = sourceMode()
         audioUri = setting("audio")
         textUri = setting("text")
         ankerUri = setting("anker")
+        youtubeUrlText = youtubeUrl()
+        srtUri = srtUri()
         modelName = setting("model")
         playbackSpeed = playbackSpeed()
-        savedPositionMs = if (audioUri.isNotEmpty()) prefs().getInt("pos|$audioUri", 0) else 0
+        val key = positionKeyForSource(currentSourceMode, audioUri, youtubeUrlText)
+        savedPositionMs = if (
+            (currentSourceMode == SOURCE_MODE_YOUTUBE && youtubeUrlText.isNotBlank()) ||
+            (currentSourceMode == SOURCE_MODE_FILES && audioUri.isNotEmpty())
+        ) prefs().getInt(key, 0) else 0
     }
 
     private fun startPlaybackService() {
-        if (audioUri.isEmpty() || textUri.isEmpty() || ankerUri.isEmpty() || modelName.isBlank()) {
-            uiErrorMessage = "Bitte alle Dateien wählen und ein Modell in den Einstellungen eintragen."
+        val missingSource = if (currentSourceMode == SOURCE_MODE_YOUTUBE) {
+            youtubeUrlText.isBlank() || srtUri.isEmpty()
+        } else {
+            audioUri.isEmpty() || textUri.isEmpty() || ankerUri.isEmpty()
+        }
+        if (missingSource || modelName.isBlank()) {
+            uiErrorMessage = if (currentSourceMode == SOURCE_MODE_YOUTUBE) {
+                "Bitte YouTube-Link, SRT-Datei und Modell in den Einstellungen eintragen."
+            } else {
+                "Bitte alle Dateien wählen und ein Modell in den Einstellungen eintragen."
+            }
             return
         }
         uiErrorMessage = null
@@ -234,7 +279,8 @@ class MainActivity : ComponentActivity() {
 private fun MainScreen(
     playerState: PlayerService.PlayerState,
     uiErrorMessage: String?,
-    audioUri: String,
+    sourceLabel: String,
+    hasSource: Boolean,
     effectivePositionMs: Int,
     effectiveDurationMs: Int,
     playbackSpeed: Float,
@@ -303,10 +349,8 @@ private fun MainScreen(
                                 MaterialTheme.colorScheme.onSurface
                             }
                         )
-                        val fileName = if (audioUri.isEmpty()) "Keine Audio gewählt"
-                        else Uri.parse(audioUri).lastPathSegment ?: audioUri
                         Text(
-                            text = fileName,
+                            text = sourceLabel,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1
@@ -347,7 +391,7 @@ private fun MainScreen(
                 positionMs = effectivePositionMs,
                 durationMs = effectiveDurationMs,
                 speed = playbackSpeed,
-                canControlAudio = audioUri.isNotEmpty(),
+                canControlAudio = hasSource,
                 onPlayPauseOrStart = onPlayPauseOrStart,
                 onSeekTo = onSeekTo,
                 onSeekBy = onSeekBy,

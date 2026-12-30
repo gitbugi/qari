@@ -100,6 +100,7 @@ class PlayerService : Service() {
     @Volatile private var listening = false
     private var micThread: Thread? = null
     private var running = false
+    @Volatile private var extracting = false
     private var playbackSpeed = 1.0f
 
     private val ticker = object : Runnable {
@@ -130,7 +131,7 @@ class PlayerService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         )
-        if (player != null) log("Läuft schon. Erst beenden.")
+        if (player != null || extracting) log("Läuft schon. Erst beenden.")
         else try {
             start()
             main.removeCallbacks(ticker)
@@ -146,11 +147,44 @@ class PlayerService : Service() {
         contentResolver.openInputStream(uri)!!.bufferedReader().use { it.readText() }
 
     private fun start() {
-        val uri = Uri.parse(setting("audio"))
-        transcript = Transcript(read(Uri.parse(setting("text"))), read(Uri.parse(setting("anker"))))
-        posKey = "pos|$uri"
+        val mode = sourceMode()
         playbackSpeed = playbackSpeed()
 
+        if (mode == SOURCE_MODE_YOUTUBE) {
+            val ytUrl = youtubeUrl().trim()
+            transcript = Transcript.fromSrt(read(Uri.parse(srtUri())))
+            posKey = positionKeyForSource(SOURCE_MODE_YOUTUBE, "", ytUrl)
+            setupAudioSession()
+            extracting = true
+            log("Lade YouTube-Audio…")
+            thread {
+                val result = runCatching { YouTubeAudioExtractor.extractAudio(this@PlayerService, ytUrl) }
+                main.post {
+                    extracting = false
+                    if (!running) return@post
+                    result.fold(
+                        onSuccess = { extracted ->
+                            preparePlayer { setDataSource(extracted.streamUrl) }
+                            startListening()
+                        },
+                        onFailure = { error ->
+                            log("YouTube-Fehler: ${error.message ?: error.javaClass.simpleName}")
+                            stopSelf()
+                        }
+                    )
+                }
+            }
+        } else {
+            val uri = Uri.parse(setting("audio"))
+            transcript = Transcript(read(Uri.parse(setting("text"))), read(Uri.parse(setting("anker"))))
+            posKey = positionKeyForSource(SOURCE_MODE_FILES, uri.toString(), "")
+            setupAudioSession()
+            preparePlayer { setDataSource(this@PlayerService, uri) }
+            startListening()
+        }
+    }
+
+    private fun setupAudioSession() {
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
         val headset = audio.availableCommunicationDevices.firstOrNull {
             it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
@@ -168,9 +202,12 @@ class PlayerService : Service() {
             .setOnAudioFocusChangeListener { if (it < 0 && !busy) onCommand("stopp") }
             .build().also { audio.requestAudioFocus(it) }
         initTts()
+    }
+
+    private fun preparePlayer(configureDataSource: MediaPlayer.() -> Unit) {
         player = MediaPlayer().apply {
             setAudioAttributes(voice)
-            setDataSource(this@PlayerService, uri)
+            configureDataSource()
             setOnPreparedListener {
                 it.seekTo(prefs().getInt(posKey, 0))
                 prepared = true
@@ -185,7 +222,6 @@ class PlayerService : Service() {
             setOnErrorListener { _, a, b -> log("Player-Fehler $a/$b"); true }
             prepareAsync()
         }
-        startListening()
     }
 
     private fun initTts() {
@@ -573,6 +609,7 @@ class PlayerService : Service() {
 
     override fun onDestroy() {
         running = false
+        extracting = false
         instance = null
         listening = false
         micThread?.join(1000)

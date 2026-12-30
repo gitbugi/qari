@@ -19,7 +19,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.lifecycleScope
 import com.example.qari.ui.theme.QariTheme
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class SettingsActivity : ComponentActivity() {
 
@@ -31,6 +35,10 @@ class SettingsActivity : ComponentActivity() {
     private var afterTranslationSecondsText by mutableStateOf("5")
     private var voiceBackSecondsText by mutableStateOf("10")
     private var translateSentencesText by mutableStateOf("2")
+    private var currentSourceMode by mutableStateOf(SOURCE_MODE_FILES)
+    private var youtubeUrlText by mutableStateOf("")
+    private var isUpdatingExtractor by mutableStateOf(false)
+    private var extractorUpdateStatus by mutableStateOf<String?>(null)
 
     private val fileDefinitions = listOf(
         "audio" to "Audio",
@@ -185,28 +193,125 @@ class SettingsActivity : ComponentActivity() {
                             )
                         }
 
-                        SettingsSection(title = "Dateien") {
+                        SettingsSection(title = "Quelle") {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                fileDefinitions.forEach { (key, label) ->
-                                    val uri = fileUris[key].orEmpty()
-                                    val displayName =
-                                        if (uri.isEmpty()) "wählen"
-                                        else Uri.parse(uri).lastPathSegment ?: uri
+                                val sourceModes = listOf(
+                                    SOURCE_MODE_FILES to "Lokale Dateien (Audio, TXT, JSON)",
+                                    SOURCE_MODE_YOUTUBE to "YouTube-Link + SRT"
+                                )
+                                sourceModes.forEach { (modeKey, modeLabel) ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                currentSourceMode = modeKey
+                                                setSourceMode(modeKey)
+                                            }
+                                            .padding(vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        RadioButton(
+                                            selected = currentSourceMode == modeKey,
+                                            onClick = {
+                                                currentSourceMode = modeKey
+                                                setSourceMode(modeKey)
+                                            }
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = modeLabel,
+                                            style = MaterialTheme.typography.bodyLarge
+                                        )
+                                    }
+                                }
+
+                                if (currentSourceMode == SOURCE_MODE_FILES) {
+                                    fileDefinitions.forEach { (key, label) ->
+                                        val uri = fileUris[key].orEmpty()
+                                        val displayName =
+                                            if (uri.isEmpty()) "wählen"
+                                            else Uri.parse(uri).lastPathSegment ?: uri
+                                        OutlinedButton(
+                                            onClick = {
+                                                pickingKey = key
+                                                val mime = when (key) {
+                                                    "audio" -> "audio/*"
+                                                    "text" -> "text/*"
+                                                    else -> "*/*"
+                                                }
+                                                pickDocument.launch(arrayOf(mime))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(
+                                                text = "$label: $displayName",
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    OutlinedTextField(
+                                        value = youtubeUrlText,
+                                        onValueChange = { value ->
+                                            youtubeUrlText = value
+                                            setYoutubeUrl(value)
+                                        },
+                                        label = { Text("YouTube-Link") },
+                                        placeholder = { Text("https://www.youtube.com/watch?v=...") },
+                                        singleLine = true,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    val srt = fileUris["srt"].orEmpty()
+                                    val srtDisplay =
+                                        if (srt.isEmpty()) "wählen"
+                                        else Uri.parse(srt).lastPathSegment ?: srt
                                     OutlinedButton(
                                         onClick = {
-                                            pickingKey = key
-                                            val mime = when (key) {
-                                                "audio" -> "audio/*"
-                                                "text" -> "text/*"
-                                                else -> "*/*"
-                                            }
-                                            pickDocument.launch(arrayOf(mime))
+                                            pickingKey = "srt"
+                                            pickDocument.launch(arrayOf("*/*"))
                                         },
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Text(
-                                            text = "$label: $displayName",
+                                            text = "Untertitel (SRT): $srtDisplay",
                                             maxLines = 1
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            if (isUpdatingExtractor) return@OutlinedButton
+                                            isUpdatingExtractor = true
+                                            extractorUpdateStatus = "Aktualisiere Extractor…"
+                                            lifecycleScope.launch {
+                                                val result = withContext(Dispatchers.IO) {
+                                                    runCatching {
+                                                        YouTubeAudioExtractor.updateExtractor(this@SettingsActivity)
+                                                    }
+                                                }
+                                                isUpdatingExtractor = false
+                                                extractorUpdateStatus = result.fold(
+                                                    onSuccess = { it },
+                                                    onFailure = { "Update fehlgeschlagen: ${it.message ?: it.javaClass.simpleName}" }
+                                                )
+                                            }
+                                        },
+                                        enabled = !isUpdatingExtractor,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        if (isUpdatingExtractor) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(18.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                        }
+                                        Text("Extractor aktualisieren")
+                                    }
+                                    extractorUpdateStatus?.let { statusText ->
+                                        Text(
+                                            text = statusText,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                 }
@@ -274,9 +379,12 @@ class SettingsActivity : ComponentActivity() {
         afterTranslationSecondsText = afterTranslationSeconds().toString()
         voiceBackSecondsText = voiceBackSeconds().toString()
         translateSentencesText = translateSentences().toString()
+        currentSourceMode = sourceMode()
+        youtubeUrlText = youtubeUrl()
         fileDefinitions.forEach { (key, _) ->
             fileUris[key] = setting(key)
         }
+        fileUris["srt"] = srtUri()
         textFieldDefinitions.forEach { (key, _) ->
             textFields[key] = setting(key)
         }
@@ -285,6 +393,7 @@ class SettingsActivity : ComponentActivity() {
     private fun saveTextFields() {
         val editor = prefs().edit()
         textFields.forEach { (key, value) -> editor.putString(key, value) }
+        editor.putString("youtubeUrl", youtubeUrlText)
         editor.apply()
     }
 

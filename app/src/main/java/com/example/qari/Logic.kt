@@ -5,6 +5,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.Log
+import com.yausername.youtubedl_android.YoutubeDL
+import com.yausername.youtubedl_android.YoutubeDLRequest
 import java.net.InetAddress
 import java.net.URI
 import org.json.JSONArray
@@ -80,6 +82,90 @@ fun Context.voiceBackSeconds(): Int =
 
 fun Context.setVoiceBackSeconds(seconds: Int) =
     prefs().edit().putInt("voiceBackSeconds", seconds.coerceIn(1, 300)).apply()
+
+const val SOURCE_MODE_FILES = "files"
+const val SOURCE_MODE_YOUTUBE = "youtube"
+
+fun Context.sourceMode(): String =
+    prefs().getString("sourceMode", SOURCE_MODE_FILES) ?: SOURCE_MODE_FILES
+
+fun Context.setSourceMode(mode: String) =
+    prefs().edit().putString(
+        "sourceMode",
+        if (mode == SOURCE_MODE_YOUTUBE) SOURCE_MODE_YOUTUBE else SOURCE_MODE_FILES
+    ).apply()
+
+fun Context.youtubeUrl(): String =
+    prefs().getString("youtubeUrl", "") ?: ""
+
+fun Context.setYoutubeUrl(url: String) =
+    prefs().edit().putString("youtubeUrl", url).apply()
+
+fun Context.srtUri(): String =
+    prefs().getString("srt", "") ?: ""
+
+fun Context.setSrtUri(uri: String) =
+    prefs().edit().putString("srt", uri).apply()
+
+fun positionKeyForSource(mode: String, audioUri: String, youtubeUrl: String): String =
+    if (mode == SOURCE_MODE_YOUTUBE) "pos|yt|${youtubeUrl.trim()}"
+    else "pos|$audioUri"
+
+object YouTubeAudioExtractor {
+    data class ExtractedAudio(
+        val streamUrl: String,
+        val title: String?,
+        val durationMs: Int
+    )
+
+    @Volatile
+    private var initialized = false
+    private val initLock = Any()
+
+    fun ensureInitialized(context: Context) {
+        if (initialized) return
+        synchronized(initLock) {
+            if (!initialized) {
+                YoutubeDL.getInstance().init(context.applicationContext)
+                initialized = true
+            }
+        }
+    }
+
+    fun extractAudio(context: Context, youtubeUrl: String): ExtractedAudio {
+        val url = youtubeUrl.trim()
+        require(url.startsWith("http://") || url.startsWith("https://")) {
+            "Bitte einen gültigen YouTube-Link eingeben."
+        }
+        ensureInitialized(context)
+        val request = YoutubeDLRequest(url).apply {
+            addOption("-f", "bestaudio[ext=m4a]/bestaudio[ext=mp4]/bestaudio")
+            addOption("--no-playlist")
+        }
+        val info = YoutubeDL.getInstance().getInfo(request)
+        val streamUrl = info.url?.takeIf { it.isNotBlank() }
+            ?: error("Kein Audiostream für diesen YouTube-Link gefunden.")
+        val durationMs = (info.duration * 1000L).coerceAtLeast(0L).toInt()
+        return ExtractedAudio(
+            streamUrl = streamUrl,
+            title = info.title?.takeIf { it.isNotBlank() },
+            durationMs = durationMs
+        )
+    }
+
+    fun updateExtractor(context: Context): String {
+        ensureInitialized(context)
+        val status = YoutubeDL.getInstance().updateYoutubeDL(
+            context.applicationContext,
+            YoutubeDL.UpdateChannel.STABLE
+        )
+        return when (status) {
+            YoutubeDL.UpdateStatus.DONE -> "Extractor wurde aktualisiert."
+            YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> "Extractor ist bereits aktuell."
+            null -> "Extractor-Update abgeschlossen."
+        }
+    }
+}
 
 const val MIN_PLAYBACK_SPEED = 0.5f
 const val MAX_PLAYBACK_SPEED = 3.0f
@@ -220,13 +306,69 @@ private fun similarity(a: String, b: String): Double {
     return 1.0 - row[b.length].toDouble() / max(1, max(a.length, b.length))
 }
 
-class Transcript(text: String, json: String) {
-    private val words = text.replace('\uFEFF', ' ')
-        .split(Regex("[\\s\\u00A0\\u2000-\\u200A\\u202F\\u3000]+")).filter { it.isNotEmpty() }
-    private val anchors = JSONArray(json).let { a ->
-        List(a.length()) { a.getJSONObject(it).run { getDouble("t") to getInt("i") } }
-    }.filter { it.second < words.size }.sortedBy { it.first }
+class Transcript private constructor(
+    private val words: List<String>,
+    anchorsInput: List<Pair<Double, Int>>
+) {
+    private val anchors = anchorsInput
+        .filter { it.second in words.indices }
+        .sortedBy { it.first }
     private val skipped = BooleanArray(words.size)
+
+    constructor(text: String, json: String) : this(
+        words = tokenizeWords(text),
+        anchorsInput = JSONArray(json).let { a ->
+            List(a.length()) { a.getJSONObject(it).run { getDouble("t") to getInt("i") } }
+        }
+    )
+
+    companion object {
+        private val SRT_TIMESTAMP_LINE = Regex(
+            """^\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}|\d{1,2}:\d{2}[,.]\d{1,3})\s*-->\s*(?:\d{1,2}:\d{2}:\d{2}[,.]\d{1,3}|\d{1,2}:\d{2}[,.]\d{1,3}).*$"""
+        )
+        private val HTML_TAGS = Regex("<[^>]+>")
+
+        private fun tokenizeWords(text: String): List<String> =
+            text.replace('\uFEFF', ' ')
+                .split(Regex("[\\s\\u00A0\\u2000-\\u200A\\u202F\\u3000]+"))
+                .filter { it.isNotEmpty() }
+
+        private fun parseSrtTimestampSeconds(raw: String): Double {
+            val normalized = raw.trim().replace(',', '.')
+            val parts = normalized.split(':')
+            return when (parts.size) {
+                3 -> parts[0].toDouble() * 3600.0 + parts[1].toDouble() * 60.0 + parts[2].toDouble()
+                2 -> parts[0].toDouble() * 60.0 + parts[1].toDouble()
+                else -> error("Ungültiger SRT-Zeitstempel: $raw")
+            }
+        }
+
+        /** Erzeugt ein [Transcript] direkt aus dem Inhalt einer .srt-Untertiteldatei. */
+        fun fromSrt(srt: String): Transcript {
+            val allWords = mutableListOf<String>()
+            val srtAnchors = mutableListOf<Pair<Double, Int>>()
+            val blocks = srt.replace("\uFEFF", "").split(Regex("\\r?\\n\\s*\\r?\\n"))
+            for (block in blocks) {
+                val lines = block.lines()
+                val tsIndex = lines.indexOfFirst { SRT_TIMESTAMP_LINE.matches(it) }
+                if (tsIndex < 0) continue
+                val match = SRT_TIMESTAMP_LINE.matchEntire(lines[tsIndex]) ?: continue
+                val startSeconds = parseSrtTimestampSeconds(match.groupValues[1])
+                val cueText = lines.drop(tsIndex + 1)
+                    .joinToString(" ")
+                    .replace(HTML_TAGS, " ")
+                val cueWords = tokenizeWords(cueText)
+                if (cueWords.isNotEmpty()) {
+                    srtAnchors.add(startSeconds to allWords.size)
+                    allWords.addAll(cueWords)
+                }
+            }
+            require(allWords.isNotEmpty() && srtAnchors.isNotEmpty()) {
+                "SRT-Datei enthält keinen gültigen Text oder keine Zeitstempel"
+            }
+            return Transcript(allWords, srtAnchors)
+        }
+    }
 
     init {
         require(words.isNotEmpty() && anchors.isNotEmpty()) { "Text oder Anker leer" }
