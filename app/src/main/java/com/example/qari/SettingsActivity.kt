@@ -29,6 +29,7 @@ class SettingsActivity : ComponentActivity() {
     private var isDarkMode by mutableStateOf(true)
     private var afterTranslationMode by mutableStateOf("seconds")
     private var afterTranslationSecondsText by mutableStateOf("5")
+    private var voiceBackSecondsText by mutableStateOf("10")
     private var translateSentencesText by mutableStateOf("2")
 
     private val fileDefinitions = listOf(
@@ -167,6 +168,23 @@ class SettingsActivity : ComponentActivity() {
                             }
                         }
 
+                        SettingsSection(title = "Sprachbefehle") {
+                            OutlinedTextField(
+                                value = voiceBackSecondsText,
+                                onValueChange = { raw ->
+                                    val digits = raw.filter { it.isDigit() }
+                                    voiceBackSecondsText = digits
+                                    digits.toIntOrNull()?.let { sec ->
+                                        setVoiceBackSeconds(sec)
+                                    }
+                                },
+                                label = { Text("Zurückspulen bei „zurück“ (Sekunden)") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
                         SettingsSection(title = "Dateien") {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 fileDefinitions.forEach { (key, label) ->
@@ -254,6 +272,7 @@ class SettingsActivity : ComponentActivity() {
         isDarkMode = darkMode()
         afterTranslationMode = afterTranslationMode()
         afterTranslationSecondsText = afterTranslationSeconds().toString()
+        voiceBackSecondsText = voiceBackSeconds().toString()
         translateSentencesText = translateSentences().toString()
         fileDefinitions.forEach { (key, _) ->
             fileUris[key] = setting(key)

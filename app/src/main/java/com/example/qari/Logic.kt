@@ -75,6 +75,27 @@ fun Context.translateSentences(): Int =
 fun Context.setTranslateSentences(count: Int) =
     prefs().edit().putInt("translateSentences", count.coerceIn(1, 20)).apply()
 
+fun Context.voiceBackSeconds(): Int =
+    prefs().getInt("voiceBackSeconds", 10).coerceIn(1, 300)
+
+fun Context.setVoiceBackSeconds(seconds: Int) =
+    prefs().edit().putInt("voiceBackSeconds", seconds.coerceIn(1, 300)).apply()
+
+const val MIN_PLAYBACK_SPEED = 0.5f
+const val MAX_PLAYBACK_SPEED = 3.0f
+const val PLAYBACK_SPEED_STEP = 0.1f
+
+fun normalizePlaybackSpeed(speed: Float): Float {
+    val stepped = kotlin.math.round(speed * 10f) / 10f
+    return stepped.coerceIn(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+}
+
+fun Context.playbackSpeed(): Float =
+    normalizePlaybackSpeed(prefs().getFloat("playbackSpeed", 1.0f))
+
+fun Context.setPlaybackSpeed(speed: Float) =
+    prefs().edit().putFloat("playbackSpeed", normalizePlaybackSpeed(speed)).apply()
+
 fun formatDurationMs(ms: Int): String {
     val totalSeconds = max(0, ms / 1000)
     val hours = totalSeconds / 3600

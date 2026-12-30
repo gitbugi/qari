@@ -12,9 +12,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import com.example.qari.ui.theme.QariTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
@@ -50,6 +51,7 @@ class MainActivity : ComponentActivity() {
     private var ankerUri by mutableStateOf("")
     private var modelName by mutableStateOf("")
     private var savedPositionMs by mutableIntStateOf(0)
+    private var playbackSpeed by mutableFloatStateOf(1.0f)
     private var uiErrorMessage by mutableStateOf<String?>(null)
 
     private val askPermissions =
@@ -118,6 +120,9 @@ class MainActivity : ComponentActivity() {
                 val effectivePositionMs =
                     if (playerState.prepared) playerState.positionMs
                     else savedPositionMs.coerceIn(0, effectiveDurationMs.coerceAtLeast(0))
+                val effectiveSpeed =
+                    if (playerState.running) playerState.speed
+                    else playbackSpeed
 
                 MainScreen(
                     playerState = playerState,
@@ -125,6 +130,7 @@ class MainActivity : ComponentActivity() {
                     audioUri = audioUri,
                     effectivePositionMs = effectivePositionMs,
                     effectiveDurationMs = effectiveDurationMs,
+                    playbackSpeed = effectiveSpeed,
                     followText = followText,
                     onToggleFollowText = { followText = !followText },
                     onOpenInfo = { showInfoDialog = true },
@@ -161,6 +167,14 @@ class MainActivity : ComponentActivity() {
                             savedPositionMs = clamped
                             prefs().edit().putInt("pos|$audioUri", clamped).apply()
                         }
+                    },
+                    onChangeSpeed = { newSpeed ->
+                        val normalized = normalizePlaybackSpeed(newSpeed)
+                        playbackSpeed = normalized
+                        setPlaybackSpeed(normalized)
+                        if (playerState.running) {
+                            PlayerService.setSpeed(normalized)
+                        }
                     }
                 )
 
@@ -182,6 +196,7 @@ class MainActivity : ComponentActivity() {
         textUri = setting("text")
         ankerUri = setting("anker")
         modelName = setting("model")
+        playbackSpeed = playbackSpeed()
         savedPositionMs = if (audioUri.isNotEmpty()) prefs().getInt("pos|$audioUri", 0) else 0
     }
 
@@ -222,6 +237,7 @@ private fun MainScreen(
     audioUri: String,
     effectivePositionMs: Int,
     effectiveDurationMs: Int,
+    playbackSpeed: Float,
     followText: Boolean,
     onToggleFollowText: () -> Unit,
     onOpenInfo: () -> Unit,
@@ -231,7 +247,8 @@ private fun MainScreen(
     onPlayPauseOrStart: () -> Unit,
     onStopService: () -> Unit,
     onSeekTo: (Int) -> Unit,
-    onSeekBy: (Int) -> Unit
+    onSeekBy: (Int) -> Unit,
+    onChangeSpeed: (Float) -> Unit
 ) {
     Scaffold(
         topBar = {
@@ -329,10 +346,12 @@ private fun MainScreen(
                 isPlaying = playerState.running && playerState.playWanted,
                 positionMs = effectivePositionMs,
                 durationMs = effectiveDurationMs,
+                speed = playbackSpeed,
                 canControlAudio = audioUri.isNotEmpty(),
                 onPlayPauseOrStart = onPlayPauseOrStart,
                 onSeekTo = onSeekTo,
-                onSeekBy = onSeekBy
+                onSeekBy = onSeekBy,
+                onChangeSpeed = onChangeSpeed
             )
         }
     }
@@ -390,7 +409,7 @@ private fun TranscriptFollowerView(
             modifier = modifier,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            itemsIndexed((0 until chunkCount).toList()) { _, chunkIdx ->
+            items(chunkCount) { chunkIdx ->
                 val start = chunkIdx * chunkSize
                 val end = minOf(words.size, start + chunkSize)
                 val annotated = remember(
@@ -439,10 +458,12 @@ private fun PlayerControlsCard(
     isPlaying: Boolean,
     positionMs: Int,
     durationMs: Int,
+    speed: Float,
     canControlAudio: Boolean,
     onPlayPauseOrStart: () -> Unit,
     onSeekTo: (Int) -> Unit,
-    onSeekBy: (Int) -> Unit
+    onSeekBy: (Int) -> Unit,
+    onChangeSpeed: (Float) -> Unit
 ) {
     var dragging by remember { mutableStateOf(false) }
     var dragPositionMs by remember { mutableFloatStateOf(0f) }
@@ -527,6 +548,35 @@ private fun PlayerControlsCard(
                     enabled = canControlAudio && durationMs > 0
                 ) {
                     Text("10s ▶▶")
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = { onChangeSpeed(speed - PLAYBACK_SPEED_STEP) },
+                    enabled = speed > MIN_PLAYBACK_SPEED,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Text("−")
+                }
+                Text(
+                    text = String.format(Locale.GERMAN, "%.1fx", speed),
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clickable { onChangeSpeed(1.0f) }
+                        .padding(horizontal = 20.dp, vertical = 6.dp)
+                )
+                FilledTonalButton(
+                    onClick = { onChangeSpeed(speed + PLAYBACK_SPEED_STEP) },
+                    enabled = speed < MAX_PLAYBACK_SPEED,
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp)
+                ) {
+                    Text("+")
                 }
             }
         }
@@ -632,6 +682,7 @@ private fun CommandsInfoDialog(onDismiss: () -> Unit) {
     val commands = listOf(
         "„stopp“ / „stop“" to "Pausiert die Wiedergabe oder bricht die aktuelle Aktion ab.",
         "„weiter“" to "Setzt die Audiowiedergabe fort.",
+        "„zurück“" to "Springt in der Audiowiedergabe zurück (Standard: 10 Sekunden, in den Einstellungen anpassbar).",
         "„übersetzen“" to "Pausiert das Audio, übersetzt den aktuellen Abschnitt (ca. 2–3 Sätze) und liest die Übersetzung vor.",
         "„wort“" to "Nach dem Piepton das gesuchte arabische Wort sprechen – die App sucht es im Kontext und erklärt die Bedeutung.",
         "„nein“" to "Wechselt nach „wort“ zum nächsten möglichen Treffer, falls das falsche Wort erkannt wurde."

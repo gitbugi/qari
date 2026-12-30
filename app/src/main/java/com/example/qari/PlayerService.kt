@@ -33,6 +33,7 @@ class PlayerService : Service() {
         val playWanted: Boolean = true,
         val positionMs: Int = 0,
         val durationMs: Int = 0,
+        val speed: Float = 1.0f,
         val status: String = "Nicht gestartet"
     )
 
@@ -42,7 +43,7 @@ class PlayerService : Service() {
         private const val RATE = 16000
         private const val MODEL = "model-de"
         private const val GRAMMAR =
-            """["stopp", "stop", "weiter", "übersetzen", "wort", "nein", "[unk]"]"""
+            """["stopp", "stop", "weiter", "zurück", "übersetzen", "wort", "nein", "[unk]"]"""
         var status = "Nicht gestartet"
             private set
         var listener: ((String) -> Unit)? = null
@@ -63,6 +64,10 @@ class PlayerService : Service() {
 
         fun seekBy(deltaMs: Int) {
             instance?.let { service -> service.main.post { service.handleSeekBy(deltaMs) } }
+        }
+
+        fun setSpeed(speed: Float) {
+            instance?.let { service -> service.main.post { service.handleSetSpeed(speed) } }
         }
     }
 
@@ -95,11 +100,19 @@ class PlayerService : Service() {
     @Volatile private var listening = false
     private var micThread: Thread? = null
     private var running = false
+    private var playbackSpeed = 1.0f
 
     private val ticker = object : Runnable {
         override fun run() {
             publishState()
-            if (running) main.postDelayed(this, 250L)
+            if (running) {
+                val intervalMs = if (prepared && player?.isPlaying == true) {
+                    (150L / playbackSpeed).toLong().coerceIn(50L, 250L)
+                } else {
+                    250L
+                }
+                main.postDelayed(this, intervalMs)
+            }
         }
     }
 
@@ -136,6 +149,7 @@ class PlayerService : Service() {
         val uri = Uri.parse(setting("audio"))
         transcript = Transcript(read(Uri.parse(setting("text"))), read(Uri.parse(setting("anker"))))
         posKey = "pos|$uri"
+        playbackSpeed = playbackSpeed()
 
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
         val headset = audio.availableCommunicationDevices.firstOrNull {
@@ -223,10 +237,24 @@ class PlayerService : Service() {
         tts?.speak(text, TextToSpeech.QUEUE_ADD, null, if (last) "ende$job" else "teil")
     }
 
+    private fun applyPlaybackSpeed(p: MediaPlayer) {
+        runCatching {
+            val params = p.playbackParams
+            if (params.speed != playbackSpeed) {
+                p.playbackParams = params.setSpeed(playbackSpeed)
+            }
+        }.onFailure {
+            Log.w("qari", "Geschwindigkeit $playbackSpeed nicht unterstützt: ${it.message}")
+        }
+    }
+
     private fun sync() {
         val p = player ?: return
         if (!prepared || !micReady) return
-        if (playWanted && !p.isPlaying) p.start()
+        if (playWanted && !p.isPlaying) {
+            p.start()
+            applyPlaybackSpeed(p)
+        }
         if (!playWanted && p.isPlaying) {
             p.pause()
             prefs().edit().putInt(posKey, p.currentPosition).apply()
@@ -256,6 +284,17 @@ class PlayerService : Service() {
         handleSeekTo(p.currentPosition + deltaMs)
     }
 
+    private fun handleSetSpeed(newSpeed: Float) {
+        val normalized = normalizePlaybackSpeed(newSpeed)
+        playbackSpeed = normalized
+        setPlaybackSpeed(normalized)
+        val p = player
+        if (prepared && p != null && p.isPlaying) {
+            applyPlaybackSpeed(p)
+        }
+        publishState()
+    }
+
     private fun publishState(positionOverride: Int? = null) {
         val p = player
         val pos = positionOverride ?: if (prepared && p != null) p.currentPosition else 0
@@ -268,6 +307,7 @@ class PlayerService : Service() {
             playWanted = playWanted,
             positionMs = pos,
             durationMs = dur,
+            speed = playbackSpeed,
             status = status
         )
     }
@@ -292,8 +332,8 @@ class PlayerService : Service() {
         busy = true
         playWanted = false
         val ms = if (prepared) player?.currentPosition ?: 0 else 0
-        // 2 s zurück: Reaktionszeit und Erkennung
-        word = transcript?.indexAt(ms / 1000.0 - 2) ?: 0
+        // 2 s zurück: Reaktionszeit und Erkennung (skaliert mit Wiedergabegeschwindigkeit)
+        word = transcript?.indexAt(ms / 1000.0 - 2.0 * playbackSpeed) ?: 0
         sync()
         beep()
     }
@@ -307,6 +347,13 @@ class PlayerService : Service() {
                 busy = false
                 playWanted = text == "weiter"
                 beep()
+                sync()
+            }
+            "zurück" -> {
+                cancel()
+                busy = false
+                beep()
+                handleSeekBy(-voiceBackSeconds() * 1000)
                 sync()
             }
             "übersetzen" -> {
@@ -519,7 +566,7 @@ class PlayerService : Service() {
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle("Qari")
-            .setContentText("stopp, weiter, übersetzen, wort, nein")
+            .setContentText("stopp, weiter, zurück, übersetzen, wort, nein")
             .addAction(Notification.Action.Builder(null, "Beenden", quit).build())
             .build()
     }
